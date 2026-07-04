@@ -21,7 +21,7 @@ set -u
 CLUSTER="jsbox-satoken"
 IMG="jsbox-satoken:test"
 REG_VOL="jsbox_cargo_reg"
-REPO="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
 skip() { echo "SKIP: $*"; exit 0; }
 for tool in docker kind kubectl; do command -v "$tool" >/dev/null 2>&1 || skip "$tool not found"; done
@@ -48,7 +48,7 @@ drun run --rm -v "$(winpath "$REPO"):/work" -v "$REG_VOL:/usr/local/cargo/regist
 echo "== [image] building $IMG from the freshly-built binaries =="
 # Assemble a clean build context ($WD) with just the binaries + Dockerfile — the repo .dockerignore
 # excludes target/, so we cannot build from the repo root.
-cp "$REPO/target/debug/fabricd" "$REPO/target/debug/runlet" "$REPO/Dockerfile.satoken" "$WD/" || { echo "binaries missing"; exit 1; }
+cp "$REPO/target/debug/fabricd" "$REPO/target/debug/runlet" "$REPO/scripts/Dockerfile.satoken" "$WD/" || { echo "binaries missing"; exit 1; }
 mv "$WD/Dockerfile.satoken" "$WD/Dockerfile"
 ( cd "$WD" && drun build -t "$IMG" . ) >/dev/null || { echo "docker build failed"; exit 1; }
 
