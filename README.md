@@ -10,13 +10,27 @@ Powered by QuickJS (via rquickjs), axum, and mimalloc.
 ## [Docker](https://github.com/hlop3z/jsbox/pkgs/container/jsbox)
 
 - [Docker-Compose](container/)
+- Upgrading from 0.1.x? Read the [changelog](CHANGELOG.md) first: old configs may not start.
+
+The image listens on all interfaces and **refuses to start without an `access_token`**, so
+give it a `config.json`:
+
+```json
+{
+  "server": { "host": "0.0.0.0", "port": 3000 },
+  "access_token": "replace-with-a-long-random-secret"
+}
+```
 
 ```sh
-docker run --rm -it -p 4172:3000 ghcr.io/hlop3z/jsbox:latest
+docker run --rm -it -p 4172:3000 \
+  -v "$PWD/config.json:/app/config.json:ro" \
+  ghcr.io/hlop3z/jsbox:latest
 ```
 
 ```sh
 curl -X POST http://localhost:4172/execute -H "Content-Type: application/json" \
+-H "Authorization: Bearer replace-with-a-long-random-secret" \
 -d '{
   "script": "function handler(ctx) { return json({ greeting: \"hello \" + ctx.name }, null); }",
   "context": { "name": "Alice" }

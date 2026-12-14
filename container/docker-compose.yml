@@ -2,8 +2,10 @@ services:
   jsbox:
     container_name: jsbox
     image: ghcr.io/hlop3z/jsbox:latest
+    # Loopback only: config.json sets `allow_unauthenticated`, so anyone who can reach this
+    # port can run code. Set an `access_token` there before publishing it more widely.
     ports:
-      - "4172:3000"
+      - "127.0.0.1:4172:3000"
     volumes:
       - ./config.json:/app/config.json:ro
     restart: unless-stopped

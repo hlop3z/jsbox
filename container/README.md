@@ -26,6 +26,35 @@ The default `config.json` controls engine limits and server binding:
 
 You can safely adjust it before starting the service.
 
+**This sample is for local development only.** It sets two options you should not use in
+production:
+
+- `"allow_unauthenticated": true` lets the service start without an `access_token`. That is
+  acceptable here because `docker-compose.yml` publishes the port on `127.0.0.1` only.
+- `"debug": true` lets `api` and `s3` reach localhost and private addresses.
+
+To expose the service beyond your machine, remove both, set an `access_token`, send it as
+`Authorization: Bearer <token>`, and change the port mapping. With neither `access_token` nor
+`allow_unauthenticated` set, the container exits at startup with `refusing to start`.
+
+To use registered scripts (`key`) and shared modules (`import`), mount the folders and point
+`config.json` at them:
+
+```yaml
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - ./scripts:/app/scripts:ro
+      - ./modules:/app/modules:ro
+```
+
+```json
+  "scripts_dir": "/app/scripts",
+  "modules_dir": "/app/modules",
+```
+
+Both folders are read once at startup, so restart the container after changing a file. All
+options are listed in the [configuration reference](../README.md#configuration).
+
 ---
 
 ## 3. Start the service
