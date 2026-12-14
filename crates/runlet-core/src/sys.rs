@@ -42,13 +42,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use rquickjs::{Ctx, Function, Object, Value as JsValue};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256, Sha512};
+use time::format_description::well_known::Rfc3339;
+use time::{Date, Duration, Month, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::sandbox;
@@ -377,16 +378,29 @@ fn parse_input(input: &Value) -> Result<i64, String> {
 /// Parses an RFC 3339 timestamp or a date-only `YYYY-MM-DD` → epoch milliseconds (UTC).
 fn parse_date_str(text: &str) -> Result<i64, String> {
     let trimmed = text.trim();
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(parsed.timestamp_millis());
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        let naive = date
-            .and_hms_opt(0, 0, 0)
-            .ok_or_else(|| "invalid date".to_owned())?;
-        return Ok(naive.and_utc().timestamp_millis());
-    }
-    Err(format!("cannot parse date: '{text}'"))
+    OffsetDateTime::parse(trimmed, &Rfc3339)
+        .ok()
+        .or_else(|| parse_date_only(trimmed))
+        .and_then(epoch_millis)
+        .ok_or_else(|| format!("cannot parse date: '{text}'"))
+}
+
+/// Parses `YYYY-MM-DD` as UTC midnight. Unpadded parts (`2026-6-4`) are accepted.
+fn parse_date_only(text: &str) -> Option<OffsetDateTime> {
+    let mut parts = text.splitn(3, '-');
+    let year = parts.next()?.parse::<i32>().ok()?;
+    let month = Month::try_from(parts.next()?.parse::<u8>().ok()?).ok()?;
+    let day = parts.next()?.parse::<u8>().ok()?;
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    Some(date.midnight().assume_utc())
+}
+
+/// Epoch milliseconds of an instant, rounded down (so pre-1970 instants stay ordered).
+fn epoch_millis(instant: OffsetDateTime) -> Option<i64> {
+    instant
+        .unix_timestamp()
+        .checked_mul(MILLIS_PER_SECOND)?
+        .checked_add(i64::from(instant.millisecond()))
 }
 
 /// Adds a `delta_ms` offset to a `ms` instant (checked).
@@ -402,11 +416,26 @@ fn date_add(payload: &Value) -> Result<Value, String> {
 /// Formats a `ms` instant as an RFC 3339 string (`Z`, auto sub-second precision).
 fn date_iso(payload: &Value) -> Result<Value, String> {
     let millis = field_i64(payload, "ms")?;
-    let parsed = DateTime::<Utc>::from_timestamp_millis(millis)
+    let instant = OffsetDateTime::UNIX_EPOCH
+        .checked_add(Duration::milliseconds(millis))
         .ok_or_else(|| "timestamp out of range".to_owned())?;
-    Ok(Value::String(
-        parsed.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-    ))
+    let (year, month, day) = instant.to_calendar_date();
+    let (hour, minute, second, sub_millis) = instant.to_hms_milli();
+    // ISO 8601: a year outside `0..=9999` must carry a sign.
+    let year_text = if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{year:+05}")
+    };
+    let fraction = if sub_millis == 0 {
+        String::new()
+    } else {
+        format!(".{sub_millis:03}")
+    };
+    Ok(Value::String(format!(
+        "{year_text}-{:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{fraction}Z",
+        u8::from(month)
+    )))
 }
 
 /// Converts a `ms` instant to epoch seconds.
@@ -456,4 +485,80 @@ fn divmod(value: u64, unit: u64) -> Result<(u64, u64), String> {
         .checked_rem(unit)
         .ok_or_else(|| "duration overflow".to_owned())?;
     Ok((quot, rem))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Pins what `$sys.date` accepts and the exact strings it returns to scripts.
+
+    use super::{date_iso, parse_date_str};
+    use serde_json::{Value, json};
+
+    /// 2026-06-04T12:34:56Z in epoch milliseconds.
+    const SAMPLE_MS: i64 = 1_780_576_496_000;
+
+    /// Every accepted spelling resolves to the right instant.
+    #[test]
+    fn parse_accepts_the_same_inputs() {
+        for (text, expected) in [
+            ("2026-06-04T12:34:56Z", SAMPLE_MS),
+            ("  2026-06-04T12:34:56Z  ", SAMPLE_MS),
+            ("2026-06-04t12:34:56z", SAMPLE_MS),
+            ("2026-06-04 12:34:56Z", SAMPLE_MS),
+            ("2026-06-04T12:34:56+00:00", SAMPLE_MS),
+            ("2026-06-04T14:34:56+02:00", SAMPLE_MS),
+            ("2026-06-04T07:04:56-05:30", SAMPLE_MS),
+            ("2026-06-04T12:34:56.5Z", SAMPLE_MS + 500),
+            ("2026-06-04T12:34:56.123456789Z", SAMPLE_MS + 123),
+            ("1969-12-31T23:59:59.999Z", -1),
+            ("2026-06-04", 1_780_531_200_000),
+            ("2026-6-4", 1_780_531_200_000),
+            ("2024-02-29", 1_709_164_800_000),
+        ] {
+            assert_eq!(parse_date_str(text), Ok(expected), "parse {text:?}");
+        }
+    }
+
+    /// Malformed or impossible dates are errors, never a guessed instant.
+    #[test]
+    fn parse_rejects_the_same_inputs() {
+        for text in [
+            "",
+            "today",
+            "2026-02-30",
+            "2025-02-29",
+            "2026-13-01",
+            "2026-06",
+            "2026-06-04-01",
+            "20260604",
+            "06/04/2026",
+            "2026-06-04T12:34:56",
+            "2026-06-04T12:34Z",
+            "2026-06-04T25:00:00Z",
+        ] {
+            assert!(parse_date_str(text).is_err(), "must reject {text:?}");
+        }
+    }
+
+    /// ISO output: `Z`, with milliseconds only when they are non-zero.
+    #[test]
+    fn iso_output_is_stable() {
+        for (millis, expected) in [
+            (SAMPLE_MS, "2026-06-04T12:34:56Z"),
+            (SAMPLE_MS + 120, "2026-06-04T12:34:56.120Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (-1, "1969-12-31T23:59:59.999Z"),
+            (253_402_300_800_000, "+10000-01-01T00:00:00Z"),
+        ] {
+            assert_eq!(
+                date_iso(&json!({ "ms": millis })),
+                Ok(Value::String(expected.to_owned())),
+                "iso {millis}"
+            );
+        }
+        assert!(
+            date_iso(&json!({ "ms": i64::MAX })).is_err(),
+            "an unrepresentable instant is an error"
+        );
+    }
 }

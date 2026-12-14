@@ -39,4 +39,9 @@ Clients need these changes:
 - Concurrency limits, per-partition fairness and an output size cap.
 - Trusted-identity mode (`trusted`) for running behind an authenticating edge.
 
+### Changed
+
+- Dates are handled by the `time` crate instead of the unmaintained `chrono`. Output is
+  unchanged; tests pin the exact strings `$sys.date`, `db` and `s3` produce.
+
 Every option is in the [configuration reference](README.md#configuration).

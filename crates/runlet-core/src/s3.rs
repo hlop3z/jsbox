@@ -23,7 +23,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::blocking::Client;
@@ -32,6 +31,7 @@ use rquickjs::{Ctx, Function, Value as JsValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 
 use crate::bytesize::deserialize_byte_size;
 use crate::errors::{self, ErrorOwner, ErrorSource, Fault};
@@ -1026,11 +1026,20 @@ fn current_timestamps() -> Result<(String, String, i64), String> {
         .map_err(|err| format!("clock error: {err}"))?;
     let secs = i64::try_from(since_epoch.as_secs())
         .map_err(|err| format!("timestamp out of range: {err}"))?;
-    let datetime =
-        DateTime::<Utc>::from_timestamp(secs, 0).ok_or_else(|| "invalid timestamp".to_owned())?;
-    let amz_date = datetime.format("%Y%m%dT%H%M%SZ").to_string();
-    let datestamp = datetime.format("%Y%m%d").to_string();
+    let (amz_date, datestamp) = sigv4_dates(secs)?;
     Ok((amz_date, datestamp, secs))
+}
+
+/// Formats an instant as the `SigV4` `(amz_date, datestamp)` pair:
+/// `20260604T070000Z` and `20260604`.
+fn sigv4_dates(secs: i64) -> Result<(String, String), String> {
+    let datetime = OffsetDateTime::from_unix_timestamp(secs)
+        .map_err(|err| format!("invalid timestamp: {err}"))?;
+    let (year, month, day) = datetime.to_calendar_date();
+    let (hour, minute, second) = datetime.to_hms();
+    let datestamp = format!("{year:04}{:02}{day:02}", u8::from(month));
+    let amz_date = format!("{datestamp}T{hour:02}{minute:02}{second:02}Z");
+    Ok((amz_date, datestamp))
 }
 
 /// Formats an ISO8601 UTC timestamp (`2026-06-04T07:00:00.000Z`) for a POST policy
@@ -1040,9 +1049,15 @@ fn iso8601_expiration(now_secs: i64, expires: u64) -> Result<String, String> {
     let exp_secs = now_secs
         .checked_add(delta)
         .ok_or_else(|| "expiration overflow".to_owned())?;
-    let datetime = DateTime::<Utc>::from_timestamp(exp_secs, 0)
-        .ok_or_else(|| "invalid expiration timestamp".to_owned())?;
-    Ok(datetime.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+    let datetime = OffsetDateTime::from_unix_timestamp(exp_secs)
+        .map_err(|err| format!("invalid expiration timestamp: {err}"))?;
+    let (year, month, day) = datetime.to_calendar_date();
+    let (hour, minute, second) = datetime.to_hms();
+    // Whole seconds in, so the milliseconds the policy format wants are always zero.
+    Ok(format!(
+        "{year:04}-{:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z",
+        u8::from(month)
+    ))
 }
 
 // -- Metrics ----------------------------------------------------------------
@@ -1059,5 +1074,42 @@ fn build_metric(action: &str, outcome: Option<&PresignOutcome>, start: Instant) 
         expires,
         bytes: None,
         objects: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Pins the exact date strings `SigV4` signs: a store rejects any other spelling.
+
+    use super::{iso8601_expiration, sigv4_dates};
+
+    /// 2013-05-24T00:00:00Z, the instant AWS's published `SigV4` examples use.
+    const AWS_EXAMPLE_SECS: i64 = 1_369_353_600;
+
+    /// Both `SigV4` dates are zero-padded, compact, and UTC.
+    #[test]
+    fn sigv4_dates_are_stable() {
+        let pair = |amz: &str, stamp: &str| Ok((amz.to_owned(), stamp.to_owned()));
+        assert_eq!(
+            sigv4_dates(AWS_EXAMPLE_SECS),
+            pair("20130524T000000Z", "20130524")
+        );
+        assert_eq!(
+            sigv4_dates(1_767_323_045),
+            pair("20260102T030405Z", "20260102")
+        );
+    }
+
+    /// POST-policy expirations always carry milliseconds and a `Z`.
+    #[test]
+    fn expiration_is_stable() {
+        assert_eq!(
+            iso8601_expiration(AWS_EXAMPLE_SECS, 3600).as_deref(),
+            Ok("2013-05-24T01:00:00.000Z")
+        );
+        assert!(
+            iso8601_expiration(i64::MAX, 1).is_err(),
+            "overflow is an error, not a wrapped date"
+        );
     }
 }
