@@ -856,7 +856,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-backends"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "amqprs",
  "async-nats",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-wire"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "quinn",
  "rcgen",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "fabricd"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "fabric-backends",
  "fabric-wire",
@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "runlet"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum 0.8.9",
  "fabric-wire",
@@ -2628,7 +2628,7 @@ dependencies = [
 
 [[package]]
 name = "runlet-bench"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "rquickjs",
@@ -2636,7 +2636,7 @@ dependencies = [
 
 [[package]]
 name = "runlet-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-queue",
