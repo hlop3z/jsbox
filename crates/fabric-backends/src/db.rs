@@ -15,6 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::{Date, PrimitiveDateTime, Time};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle;
 use tokio::time::timeout;
@@ -561,24 +562,75 @@ fn column_to_json(row: &tokio_postgres::Row, idx: usize, col_type: &Type) -> Val
         }
         Type::JSON | Type::JSONB => get_or_null::<Value>(row, idx, |val| val),
         Type::UUID => get_or_null::<uuid::Uuid>(row, idx, |val| Value::String(val.to_string())),
-        Type::TIMESTAMP => get_or_null::<chrono::NaiveDateTime>(row, idx, |val| {
-            Value::String(val.format("%Y-%m-%dT%H:%M:%S%.f").to_string())
-        }),
-        Type::TIMESTAMPTZ => get_or_null::<chrono::DateTime<chrono::Utc>>(row, idx, |val| {
-            Value::String(val.to_rfc3339())
-        }),
-        Type::DATE => {
-            get_or_null::<chrono::NaiveDate>(row, idx, |val| Value::String(val.to_string()))
-        }
-        Type::TIME => get_or_null::<chrono::NaiveTime>(row, idx, |val| {
-            Value::String(val.format("%H:%M:%S%.f").to_string())
-        }),
+        Type::TIMESTAMP => get_or_null(row, idx, |val| Value::String(timestamp_text(val))),
+        Type::TIMESTAMPTZ => get_or_null(row, idx, |val| Value::String(timestamptz_text(val))),
+        Type::DATE => get_or_null(row, idx, |val| Value::String(date_text(val))),
+        Type::TIME => get_or_null(row, idx, |val| Value::String(time_text(val))),
         Type::NUMERIC => {
             get_or_null::<rust_decimal::Decimal>(row, idx, |val| Value::String(val.to_string()))
         }
         Type::BYTEA => get_or_null::<Vec<u8>>(row, idx, |val| Value::String(BASE64.encode(&val))),
         // Fallback: try as String.
         _ => get_or_null::<String>(row, idx, Value::String),
+    }
+}
+
+/// A `TIMESTAMP` or `TIMESTAMPTZ` that is not `infinity` / `-infinity`.
+///
+/// Postgres sends those as `i64::MAX` / `i64::MIN` microseconds. `time` with `large-dates`
+/// would decode them as real dates around the year 294,000, so they are refused here and the
+/// column falls back to null, as it always has.
+#[derive(Debug, Clone, Copy)]
+struct FiniteTimestamp(PrimitiveDateTime);
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the default NULL handling is right: get_or_null reads columns as Option<T>"
+)]
+impl<'a> FromSql<'a> for FiniteTimestamp {
+    fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn Error + Sync + Send>> {
+        if raw == i64::MAX.to_be_bytes() || raw == i64::MIN.to_be_bytes() {
+            return Err("infinite timestamp".into());
+        }
+        PrimitiveDateTime::from_sql(ty, raw).map(Self)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMESTAMP || *ty == Type::TIMESTAMPTZ
+    }
+}
+
+/// `TIMESTAMP` as text: `2026-06-04T12:34:56.120`, no offset.
+fn timestamp_text(val: FiniteTimestamp) -> String {
+    format!("{}T{}", date_text(val.0.date()), time_text(val.0.time()))
+}
+
+/// `TIMESTAMPTZ` as text. Postgres sends it as UTC, spelled `+00:00`.
+fn timestamptz_text(val: FiniteTimestamp) -> String {
+    format!("{}+00:00", timestamp_text(val))
+}
+
+/// `DATE` as text: `2026-06-04`. Years outside `0..=9999` carry a sign (ISO 8601).
+fn date_text(val: Date) -> String {
+    let (year, month, day) = val.to_calendar_date();
+    let month_number = u8::from(month);
+    if (0..=9999).contains(&year) {
+        format!("{year:04}-{month_number:02}-{day:02}")
+    } else {
+        format!("{year:+05}-{month_number:02}-{day:02}")
+    }
+}
+
+/// `TIME` as text: `12:34:56`, plus a 3- or 6-digit fraction only when it is non-zero.
+fn time_text(val: Time) -> String {
+    let (hour, minute, second, micros) = val.as_hms_micro();
+    let whole = format!("{hour:02}:{minute:02}:{second:02}");
+    if micros == 0 {
+        whole
+    } else if micros.is_multiple_of(1000) {
+        format!("{whole}.{:03}", val.millisecond())
+    } else {
+        format!("{whole}.{micros:06}")
     }
 }
 
@@ -728,9 +780,95 @@ mod tests {
     //! Verifies the `DbError` → `EgressError` mapping used by the in-process egress adapter
     //! preserves the classified fault (code / retryable / owner) and the `db` source tag.
 
-    use super::{DB_CONNECTION_FAULT, DbError};
+    use super::{
+        DB_CONNECTION_FAULT, DbError, date_text, time_text, timestamp_text, timestamptz_text,
+    };
     use fabric_wire::ErrorOwner;
     use serde_json::json;
+    use tokio_postgres::types::{FromSql, Type};
+
+    /// Microseconds from Postgres's epoch (2000-01-01) to 2026-06-04T12:34:56.
+    const SAMPLE_MICROS: i64 = 833_891_696_000_000;
+    /// Days from Postgres's epoch to 9999-12-31, the common "no end date" sentinel.
+    const LAST_FOUR_DIGIT_DAY: i32 = 2_921_939;
+
+    /// Decodes a column's binary wire form and renders it; `None` if it can't be decoded.
+    fn render<T>(col_type: &Type, raw: &[u8], text: fn(T) -> String) -> Option<String>
+    where
+        T: for<'a> FromSql<'a>,
+    {
+        T::from_sql(col_type, raw).ok().map(text)
+    }
+
+    /// `TIMESTAMP` text: no offset, fraction only when present (3 or 6 digits).
+    #[test]
+    fn timestamp_output_is_stable() {
+        for (micros, expected) in [
+            (0, Some("2000-01-01T00:00:00")),
+            (SAMPLE_MICROS, Some("2026-06-04T12:34:56")),
+            (SAMPLE_MICROS + 120_000, Some("2026-06-04T12:34:56.120")),
+            (SAMPLE_MICROS + 123_456, Some("2026-06-04T12:34:56.123456")),
+            (SAMPLE_MICROS + 1, Some("2026-06-04T12:34:56.000001")),
+            (-1, Some("1999-12-31T23:59:59.999999")),
+            // `infinity` / `-infinity` have no calendar date.
+            (i64::MAX, None),
+            (i64::MIN, None),
+        ] {
+            let got = render(&Type::TIMESTAMP, &micros.to_be_bytes(), timestamp_text);
+            assert_eq!(got.as_deref(), expected, "timestamp {micros}");
+        }
+    }
+
+    /// `TIMESTAMPTZ` text: UTC, written as `+00:00` rather than `Z`.
+    #[test]
+    fn timestamptz_output_is_stable() {
+        for (micros, expected) in [
+            (SAMPLE_MICROS, Some("2026-06-04T12:34:56+00:00")),
+            (
+                SAMPLE_MICROS + 120_000,
+                Some("2026-06-04T12:34:56.120+00:00"),
+            ),
+            (
+                SAMPLE_MICROS + 123_456,
+                Some("2026-06-04T12:34:56.123456+00:00"),
+            ),
+            (i64::MAX, None),
+        ] {
+            let got = render(&Type::TIMESTAMPTZ, &micros.to_be_bytes(), timestamptz_text);
+            assert_eq!(got.as_deref(), expected, "timestamptz {micros}");
+        }
+    }
+
+    /// `DATE` text, including years beyond four digits and before year 1.
+    #[test]
+    fn date_output_is_stable() {
+        for (days, expected) in [
+            (0, Some("2000-01-01")),
+            (-1, Some("1999-12-31")),
+            (LAST_FOUR_DIGIT_DAY, Some("9999-12-31")),
+            (LAST_FOUR_DIGIT_DAY + 1, Some("+10000-01-01")),
+            (-730_486, Some("-0001-12-31")),
+            (i32::MAX, None),
+            (i32::MIN, None),
+        ] {
+            let got = render(&Type::DATE, &days.to_be_bytes(), date_text);
+            assert_eq!(got.as_deref(), expected, "date {days}");
+        }
+    }
+
+    /// `TIME` text: fraction only when present.
+    #[test]
+    fn time_output_is_stable() {
+        for (micros, expected) in [
+            (0_i64, "00:00:00"),
+            (45_296_000_000, "12:34:56"),
+            (45_296_500_000, "12:34:56.500"),
+            (86_399_999_999, "23:59:59.999999"),
+        ] {
+            let got = render(&Type::TIME, &micros.to_be_bytes(), time_text);
+            assert_eq!(got.as_deref(), Some(expected), "time {micros}");
+        }
+    }
 
     /// A fallback (`DB_ERROR`) maps across with its retry hint and operator owner, source `db`.
     #[test]

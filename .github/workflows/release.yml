@@ -59,9 +59,11 @@ jobs:
         run: sed -i "0,/^version = .*/s//version = \"${{ steps.version.outputs.next }}\"/" Cargo.toml
 
       - name: Update Cargo.lock
+        # Only the workspace crates' own versions may change here. `generate-lockfile`
+        # would re-resolve every dependency, shipping versions `verify` never checked.
         run: |
           rustup default stable
-          cargo generate-lockfile
+          cargo update --workspace
 
       - name: Commit and tag
         run: |
